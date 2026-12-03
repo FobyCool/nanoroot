@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0
+config NANOROOT
+	bool "nanoroot built-in root grant"
+	default y
+	help
+	  Built-in (non-loadable) root-granting hook for allow-listed UIDs,
+	  controlled via /sys/kernel/security/nanoroot/{allow,revoke}.
+	  See kernel_src_patch/README.md in the nanoroot repo for the
+	  security model and limitations before enabling this on a kernel
+	  you intend to actually ship or rely on.
