@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="nr_background">#121210</color>
+    <color name="nr_surface">#1E1E1B</color>
+    <color name="nr_surface_variant">#2A2A25</color>
+    <color name="nr_on_surface">#ECECE6</color>
+    <color name="nr_on_surface_variant">#B8B8AE</color>
+    <color name="nr_primary">#C8D9B8</color>
+    <color name="nr_on_primary">#1D2614</color>
+    <color name="nr_allowed">#2E4A2C</color>
+</resources>

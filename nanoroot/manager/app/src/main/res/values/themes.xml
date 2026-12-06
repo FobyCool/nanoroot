@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Nanoroot" parent="Theme.Material3.Dark.NoActionBar">
+        <item name="colorSurface">@color/nr_surface</item>
+        <item name="colorOnSurface">@color/nr_on_surface</item>
+        <item name="colorOnSurfaceVariant">@color/nr_on_surface_variant</item>
+        <item name="colorPrimary">@color/nr_primary</item>
+        <item name="colorOnPrimary">@color/nr_on_primary</item>
+        <item name="android:windowBackground">@color/nr_background</item>
+        <item name="android:statusBarColor">@color/nr_background</item>
+        <item name="android:navigationBarColor">@color/nr_background</item>
+    </style>
+</resources>

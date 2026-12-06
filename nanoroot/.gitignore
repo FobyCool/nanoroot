@@ -1,0 +1,5 @@
+work/
+kernel_src/
+mkbootimg_tools/
+*.img
+!input/*.img
