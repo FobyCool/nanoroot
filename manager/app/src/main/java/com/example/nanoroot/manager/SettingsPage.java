@@ -33,7 +33,7 @@ class SettingsPage {
         rebootBtn.setOnClickListener(v -> new AlertDialog.Builder(ctx)
             .setTitle("Reboot now?")
             .setMessage("This asks nanoroot_daemon to reboot the device immediately.")
-            .setPositiveButton("Reboot", (d, w) -> io.execute(() -> client.exec("reboot")))
+            .setPositiveButton("Reboot", (d, w) -> io.execute(() -> client.execBlocking("reboot")))
             .setNegativeButton("Cancel", null)
             .show());
         col.addView(rebootBtn);

@@ -15,10 +15,13 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Accept SDK licenses & install platform/build-tools
-        run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+      # The hosted runner does NOT ship sdkmanager on PATH (confirmed the
+      # hard way) - this action downloads cmdline-tools, accepts licenses,
+      # and installs the given packages, all in one step.
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0 platform-tools'
 
       - name: Build debug-signed APK
         working-directory: manager

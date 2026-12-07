@@ -39,4 +39,7 @@ dependencies {
     // for ComponentActivity + ActivityResultLauncher (the module-zip picker).
     implementation("androidx.activity:activity:1.9.2")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    // WebViewCompat.addDocumentStartJavaScript - lets the kernelsu-API shim
+    // run before a module's own WebUI scripts do, instead of racing them.
+    implementation("androidx.webkit:webkit:1.12.1")
 }

@@ -120,39 +120,110 @@ public class NanorootClient {
         return simpleRequest("EXPORT_WEBROOT " + id);
     }
 
-    // ---------------- generic root exec (WebUI JS bridge) ----------------
+    // ---------------- generic root process spawning (WebUI JS bridge) ----------------
 
-    /** Runs `command` as root via the daemon; returns captured stdout, or null on failure. */
-    public String exec(String command) {
+    /** Callback for spawn(); every method may be called from a background thread. */
+    public interface SpawnCallback {
+        void onStdout(byte[] chunk);
+        void onStderr(byte[] chunk);
+        void onExit(int code);
+        void onError(String message);
+    }
+
+    /**
+     * Runs argv[0] (PATH-resolved like execvp - no shell, so args with
+     * spaces/special characters need no quoting) as root, streaming stdout
+     * and stderr chunks to the callback as they actually arrive rather than
+     * collecting everything first. Blocks the calling thread until the
+     * process exits or the connection fails - call this from a background
+     * thread, same as every other method here.
+     *
+     * env entries are ADDED to the daemon's own environment, not a full
+     * replacement - see nanoroot_daemon.c's cmd_spawn() for this known
+     * simplification versus Node's child_process env option semantics.
+     */
+    public void spawn(String[] argv, String cwd, java.util.Map<String, String> env, SpawnCallback cb) {
         try (LocalSocket sock = connect()) {
-            byte[] cmdBytes = command.getBytes(StandardCharsets.UTF_8);
-            sendLine(sock, "EXEC " + cmdBytes.length);
+            byte[] argvBytes = nulJoin(argv);
+            byte[] cwdBytes = (cwd != null ? cwd : "").getBytes(StandardCharsets.UTF_8);
+            byte[] envBytes = nulJoinEnv(env);
+
+            sendLine(sock, "SPAWN " + argvBytes.length + " " + cwdBytes.length + " " + envBytes.length);
             OutputStream os = sock.getOutputStream();
-            os.write(cmdBytes);
+            os.write(argvBytes);
+            os.write(cwdBytes);
+            os.write(envBytes);
             os.flush();
 
-            // Deliberately NOT a BufferedReader here: a buffered reader can
-            // pull raw payload bytes (following the length line) into its
-            // own internal buffer while only handing us the line, after
-            // which our subsequent raw read() calls below would be missing
-            // exactly those bytes. Read the length line byte-by-byte off
-            // the raw stream instead, so nothing is consumed past the '\n'.
+            // Same reasoning as the module-protocol note elsewhere: read
+            // each header line byte-by-byte off the raw stream so a
+            // buffered reader can never swallow bytes that belong to the
+            // chunk payload following it.
             InputStream is = sock.getInputStream();
-            String lenLine = readLineRaw(is);
-            if (lenLine == null) return null;
-            int len = Integer.parseInt(lenLine.trim());
-
-            byte[] out = new byte[len];
-            int got = 0;
-            while (got < len) {
-                int n = is.read(out, got, len - got);
-                if (n < 0) break;
-                got += n;
+            while (true) {
+                String line = readLineRaw(is);
+                if (line == null) {
+                    cb.onError("connection closed unexpectedly");
+                    return;
+                }
+                if (line.startsWith("OUT ") || line.startsWith("ERR ")) {
+                    boolean isOut = line.startsWith("OUT ");
+                    int len = Integer.parseInt(line.substring(4).trim());
+                    byte[] chunk = new byte[len];
+                    int got = 0;
+                    while (got < len) {
+                        int n = is.read(chunk, got, len - got);
+                        if (n < 0) break;
+                        got += n;
+                    }
+                    if (isOut) cb.onStdout(chunk); else cb.onStderr(chunk);
+                } else if (line.startsWith("EXIT ")) {
+                    cb.onExit(Integer.parseInt(line.substring(5).trim()));
+                    return;
+                } else {
+                    cb.onError("protocol error: " + line);
+                    return;
+                }
             }
-            return new String(out, 0, got, StandardCharsets.UTF_8);
         } catch (IOException | NumberFormatException e) {
-            return null;
+            cb.onError(e.getMessage());
         }
+    }
+
+    /** Blocking convenience for simple internal uses (e.g. the Settings page's reboot button). */
+    public String execBlocking(String... argv) {
+        StringBuilder out = new StringBuilder();
+        final int[] exitCode = {-1};
+        spawn(argv, null, null, new SpawnCallback() {
+            @Override public void onStdout(byte[] chunk) { out.append(new String(chunk, StandardCharsets.UTF_8)); }
+            @Override public void onStderr(byte[] chunk) { out.append(new String(chunk, StandardCharsets.UTF_8)); }
+            @Override public void onExit(int code) { exitCode[0] = code; }
+            @Override public void onError(String message) { }
+        });
+        return out.toString();
+    }
+
+    private byte[] nulJoin(String[] parts) {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        for (String p : parts) {
+            try {
+                bos.write(p.getBytes(StandardCharsets.UTF_8));
+                bos.write(0);
+            } catch (IOException ignored) { }
+        }
+        return bos.toByteArray();
+    }
+
+    private byte[] nulJoinEnv(java.util.Map<String, String> env) {
+        if (env == null) return new byte[0];
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        for (java.util.Map.Entry<String, String> e : env.entrySet()) {
+            try {
+                bos.write((e.getKey() + "=" + e.getValue()).getBytes(StandardCharsets.UTF_8));
+                bos.write(0);
+            } catch (IOException ignored) { }
+        }
+        return bos.toByteArray();
     }
 
     private String readLineRaw(InputStream is) throws IOException {

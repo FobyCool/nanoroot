@@ -1,19 +1,26 @@
-name: Build nanoroot (OnePlus 13 / android15-6.6)
+name: Build nanoroot (OnePlus 13)
+
+# NOTE on realistic resource usage: a confirmed real-world build of this
+# exact kernel tree took 3h12m on 8 cores locally. GitHub's free hosted
+# runners give you 2 cores and a 6-hour job limit - this may not reliably
+# fit. If this workflow times out or runs unreasonably long, you likely
+# need a self-hosted runner with more cores, or a larger GitHub-hosted
+# runner tier.
 
 on:
   workflow_dispatch:
     inputs:
-      kernel_src_url:
-        description: 'Git URL of your OnePlus 13 kernel source (OnePlusOSS release matching your exact OxygenOS build)'
+      soc_codename:
+        description: >
+          Your phone's SoC codename (e.g. "sm8750" for OnePlus 13's
+          Snapdragon 8 Elite). This alone determines the kernel manifest
+          branch; the build-script's internal platform name is looked up
+          from a small table below (only "sm8750" -> "sun" is actually
+          confirmed right now - add more pairs there as you verify them).
         required: true
-      kernel_src_ref:
-        description: 'Branch or tag of the kernel source'
-        required: true
-      defconfig:
-        description: 'Kernel defconfig target (check the kernel source''s arch/arm64/configs/ for the exact name)'
-        required: true
+        default: 'sm8750'
       boot_img_url:
-        description: 'Direct URL to your stock boot.img (leave empty to use input/boot.img committed in-repo)'
+        description: 'Direct URL to your stock boot.img (leave empty to use input/boot.img committed in-repo) - only used as a fallback; see note below'
         required: false
         default: ''
       init_boot_img_url:
@@ -27,24 +34,71 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Resolve SoC codename to manifest branch + platform target
+        id: soc
+        run: |
+          case "${{ github.event.inputs.soc_codename }}" in
+            sm8750)
+              echo "platform=sun" >> "$GITHUB_OUTPUT"
+              echo "manifest_file=oneplus_13.xml" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "ERROR: no confirmed platform-target mapping for codename '${{ github.event.inputs.soc_codename }}'."
+              echo "This project only has 'sm8750 -> sun' verified right now (OnePlus 13)."
+              echo "The platform target (what oplus_build_kernel.sh expects as its first"
+              echo "argument) is NOT derivable from the SoC codename algorithmically - it's"
+              echo "an unrelated internal name OnePlus uses - so add a verified pair to the"
+              echo "case statement in this step rather than guessing one."
+              exit 1
+              ;;
+          esac
+
       - name: Install build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential bc bison flex libssl-dev \
             libelf-dev cpio gzip lz4 python3 git curl
 
+      - name: Install the repo tool
+        run: |
+          mkdir -p "$HOME/bin"
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo > "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          git config --global user.email "ci@localhost"
+          git config --global user.name "CI"
+
       - name: Clone official mkbootimg tools
         run: git clone https://android.googlesource.com/platform/system/tools/mkbootimg mkbootimg_tools
 
-      - name: Clone your OnePlus 13 kernel source
+      - name: repo init + sync (kernel_manifest, oneplus/${{ github.event.inputs.soc_codename }})
         run: |
-          git clone --depth 1 -b "${{ github.event.inputs.kernel_src_ref }}" \
-            "${{ github.event.inputs.kernel_src_url }}" kernel_src
+          mkdir kernel_src
+          cd kernel_src
+          repo init -u https://github.com/OnePlusOSS/kernel_manifest.git \
+            -b "oneplus/${{ github.event.inputs.soc_codename }}" \
+            -m "${{ steps.soc.outputs.manifest_file }}" --depth=1
+          repo sync -c -j"$(nproc)"
 
-      - name: Wire nanoroot into the kernel source
+      - name: Wire nanoroot into kernel_platform/common
         run: |
           chmod +x scripts/apply_hook.sh
-          ./scripts/apply_hook.sh "$GITHUB_WORKSPACE/kernel_src" "$GITHUB_WORKSPACE"
+          ./scripts/apply_hook.sh "$GITHUB_WORKSPACE/kernel_src/kernel_platform/common" "$GITHUB_WORKSPACE"
+
+      - name: Inject CONFIG_NANOROOT / CONFIG_SECURITY_SELINUX_DEVELOP (best-effort)
+        run: |
+          chmod +x scripts/inject_defconfig.sh
+          ./scripts/inject_defconfig.sh "$GITHUB_WORKSPACE/kernel_src"
+
+      - name: Build the kernel (oplus_build_kernel.sh ${{ steps.soc.outputs.platform }} perf)
+        run: |
+          cd kernel_src
+          ./kernel_platform/oplus/build/oplus_build_kernel.sh "${{ steps.soc.outputs.platform }}" perf
+
+      - name: Verify the hook actually made it into the build
+        run: |
+          chmod +x scripts/verify_defconfig.sh
+          ./scripts/verify_defconfig.sh "$GITHUB_WORKSPACE/kernel_src"
 
       - name: Set up Android NDK (for daemon/su userspace binaries)
         uses: nttld/setup-ndk@v1
@@ -58,48 +112,31 @@ jobs:
           $CC -static -O2 -Wall -o daemon/nanoroot_daemon daemon/nanoroot_daemon.c
           $CC -static -O2 -Wall -o cli/nanoroot_su cli/nanoroot_su.c
 
-      - name: Build the kernel (with nanoroot baked in)
-        run: |
-          cd kernel_src
-          export ARCH=arm64
-          export CROSS_COMPILE=aarch64-linux-gnu-
-          sudo apt-get install -y gcc-aarch64-linux-gnu
-          make ${{ github.event.inputs.defconfig }}
-          # Make sure CONFIG_NANOROOT actually made it into the resolved .config;
-          # Kconfig silently drops options that aren't reachable from the menu
-          # tree if apply_hook.sh's "source" line landed somewhere unreachable.
-          grep -q 'CONFIG_NANOROOT=y' .config || {
-            echo "ERROR: CONFIG_NANOROOT is not set in the resolved .config."
-            echo "Check that kernel/Kconfig's 'source \"kernel/nanoroot/Kconfig\"'"
-            echo "line is actually inside a menu that your defconfig reaches."
-            exit 1
-          }
-          make -j"$(nproc)"
-
-      - name: Fetch stock images
+      - name: Fetch stock init_boot.img
         run: |
           mkdir -p work
-          if [ -n "${{ github.event.inputs.boot_img_url }}" ]; then
-            curl -L "${{ github.event.inputs.boot_img_url }}" -o work/boot.img
-          else
-            cp input/boot.img work/boot.img
-          fi
           if [ -n "${{ github.event.inputs.init_boot_img_url }}" ]; then
             curl -L "${{ github.event.inputs.init_boot_img_url }}" -o work/init_boot.img
           else
             cp input/init_boot.img work/init_boot.img
           fi
 
-      - name: Patch init_boot.img (ramdisk: daemon + su)
+      - name: Patch init_boot.img (ramdisk - daemon, su, module scripts)
         run: |
           chmod +x scripts/patch_init_boot.sh
           ./scripts/patch_init_boot.sh work/init_boot.img work/new-init_boot.img "$GITHUB_WORKSPACE"
 
-      - name: Patch boot.img (kernel swap)
-        run: |
-          chmod +x scripts/patch_boot_kernel.sh
-          ./scripts/patch_boot_kernel.sh work/boot.img kernel_src/out/arch/arm64/boot/Image \
-            work/new-boot.img "$GITHUB_WORKSPACE"
+      - name: Collect the built boot.img
+        # oplus_build_kernel.sh's own out/dist/boot.img is ALREADY a complete,
+        # correctly-assembled flashable image (confirmed: community reports
+        # of flashing it directly and booting fine) - unlike the generic
+        # "swap a bare Image into a stock boot.img" approach
+        # (patch_boot_kernel.sh), there's no header-field guesswork needed
+        # here, because OnePlus's own build tooling assembled it from
+        # scratch. patch_boot_kernel.sh is kept in this repo for other
+        # devices/manifests that don't produce a ready-made boot.img this
+        # way, but isn't used in this path.
+        run: cp kernel_src/out/dist/boot.img work/new-boot.img
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -108,4 +145,3 @@ jobs:
           path: |
             work/new-boot.img
             work/new-init_boot.img
-            kernel_src/out/arch/arm64/boot/Image

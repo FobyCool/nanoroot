@@ -6,10 +6,17 @@ daemon + su binary) rather than by Magisk (ramdisk-only overlay). Built and
 assembled entirely through GitHub Actions.
 
 Default target in this repo: **OnePlus 13 (dodge), kernel 6.6.144-android15
-(GKI, android15-6.6 KMI line)**. The workflow is written generically enough
-to retarget at another device by changing the kernel source URL/ref/defconfig
-inputs, but the boot-image layout assumptions (header v4, init_boot as a
-ramdisk-only partition) are specifically current-generation GKI devices.
+(GKI, android15-6.6 KMI line)**. The build workflow asks for exactly one
+thing — your SoC codename (e.g. `sm8750`) — and resolves everything else
+(manifest branch, build-script platform target) from that; see "Running the
+build" below for what that single input does and doesn't determine.
+
+**A real resource note, worth knowing before you run this**: one confirmed
+community report put a full build of this exact kernel tree at 3h12m on 8
+cores locally. GitHub's free hosted runners give you 2 cores and a 6-hour
+job limit — this may not reliably fit. If the workflow times out or runs
+unreasonably long, you likely need a self-hosted runner with more cores, or
+a larger GitHub-hosted runner tier.
 
 ## Why this design, specifically
 
@@ -46,7 +53,7 @@ daemon/nanoroot_daemon.c - runs as root from boot. Serves the uid
                           top of the file) - LIST/ADD/REMOVE for root
                           grants, LIST_MODULES/ENABLE_MODULE/
                           DISABLE_MODULE/REMOVE_MODULE/INSTALL_FROM for
-                          modules, EXPORT_WEBROOT + EXEC for module
+                          modules, EXPORT_WEBROOT + SPAWN for module
                           WebUIs (see Modules section below)
 cli/nanoroot_su.c        - the "su" binary: asks the kernel to escalate
                           the calling process via the magic prctl() value
@@ -174,25 +181,52 @@ path to write *to* for anything — see `cmd_install_from()` and
 ### Module WebUI
 
 If a module ships a `webroot/index.html`, the Modules tab shows a "WebUI"
-action that opens it in a WebView (`ModuleWebUiActivity`), with a
-`window.nanoroot` JS bridge:
+action that opens it in a WebView (`ModuleWebUiActivity`), with a JS API
+matching the **public, documented surface of the real `kernelsu` npm
+package** (https://www.npmjs.com/package/kernelsu) — same function names
+and behavior, available both as plain globals and under `window.kernelsu`:
 
 ```js
-window.nanoroot.exec("some shell command")  // returns stdout, runs as root
-window.nanoroot.moduleId()                   // the current module's id
+const { errno, stdout, stderr } = await exec("ls -l", { cwd: "/data" });
+
+const child = spawn("ls", ["-lh", "/data"]);   // no shell - argv passed
+child.stdout.on("data", (d) => console.log(d)); // straight to execvp(), so
+child.on("exit", (code) => console.log(code));  // args with spaces/special
+                                                 // chars need no escaping
+
+toast("hello from a module");
+fullScreen(true);
 ```
 
-**Be clear-eyed about what this is**: `exec()` is real, general root access
-handed to whatever JS the module's `webroot/` contains. That's inherent to
-what a WebUI feature *is* — the same thing a real KernelSU/Magisk module
-WebUI grants, not a design shortcut specific to this prototype. The one
-containment this does enforce: `ModuleWebUiActivity` refuses to navigate
-anywhere outside that module's own exported content (so a module can't use
-its WebUI as a loader for third-party pages that would then also get the
-bridge) — it does not and cannot vet what the module's own shipped JS
-chooses to do with `exec()`. That trust decision happens at module-install
-time, same as installing any Magisk/KernelSU module: only install modules
-you actually trust.
+This targets the npm package's **documented API shape**, reimplemented from
+scratch against our own daemon (`SPAWN` protocol in
+`daemon/nanoroot_daemon.c` + the shim in `ModuleWebUiActivity`'s
+`KERNELSU_SHIM_JS`) — it is **not** verified to be binary-compatible with
+existing, pre-bundled KernelSU module WebUI artifacts, which were built
+against KernelSU's own internal native bridge naming that this project has
+no independent insight into. It's meant for writing fresh WebUI code
+against nanoroot using the same mental model, or adapting an existing
+module's *source*.
+
+Two known simplifications versus the real package: `spawn()`'s `env` option
+is *added* to the daemon's own environment rather than fully replacing it,
+and stdout/stderr chunks are always decoded as UTF-8 text (never a raw
+Buffer). `exec()` goes through an actual shell (`/system/bin/sh -c`, giving
+it pipes/redirects/quoting) since that's what the npm docs describe for
+it; `spawn()` never does — it passes argv straight to `execvp()` on the
+daemon side, true to the npm package's spawn-vs-exec distinction.
+
+**Be clear-eyed about what this is**: `exec()`/`spawn()` are real, general
+root access handed to whatever JS the module's `webroot/` contains. That's
+inherent to what a WebUI feature *is* — the same thing a real KernelSU/
+Magisk module WebUI grants, not a design shortcut specific to this
+prototype. The one containment this does enforce: `ModuleWebUiActivity`
+refuses to navigate anywhere outside that module's own exported content (so
+a module can't use its WebUI as a loader for third-party pages that would
+then also get the bridge) — it does not and cannot vet what the module's
+own shipped JS chooses to do with that access. That trust decision happens
+at module-install time, same as installing any Magisk/KernelSU module: only
+install modules you actually trust.
 
 A module's `webroot/` lives under a root-owned, `0700` directory the app
 can't read directly — the daemon's `EXPORT_WEBROOT` command copies it into
@@ -202,21 +236,70 @@ automatically readable by that UID) before the WebView loads it. This
 assumes the primary-user data path (`/data/data` == `/data/user/0`); it will
 not resolve correctly under a secondary user or work profile.
 
+## How the kernel source actually gets fetched and built
+
+OnePlus doesn't publish a plain git-clone-able kernel repo. It's checked out
+with Android's `repo` multi-tree tool against a manifest, and built via a
+wrapper script that itself drives a Bazel/Kleaf build — not classic `make
+defconfig && make`:
+
+```
+repo init -u https://github.com/OnePlusOSS/kernel_manifest.git -b oneplus/sm8750 -m oneplus_13.xml --depth=1
+repo sync -c -j$(nproc)
+./kernel_platform/oplus/build/oplus_build_kernel.sh sun perf
+```
+
+The workflow's single `soc_codename` input (e.g. `sm8750`) determines the
+manifest branch directly (`oneplus/<codename>`). It does **not** determine
+`sun` — that's the build script's internal platform-target name, an
+unrelated string OnePlus uses, with no algorithmic way to derive it from
+the SoC model number. The workflow resolves it via a small, explicit lookup
+table (`sm8750 -> sun`) in its "Resolve SoC codename" step — right now only
+that one pairing is actually confirmed (this repo's whole target is OnePlus
+13). Using this for a different device means adding a verified pair to that
+table yourself, not guessing one.
+
+The device manifest file (`oneplus_13.xml`) stays fixed in the workflow,
+since this whole repo is scoped to the OnePlus 13 specifically — a
+different device sharing the same SoC would need its own manifest file,
+which is a separate thing to change from the SoC codename.
+
+**Config injection is best-effort**, flagged plainly rather than glossed
+over: Kleaf's build system resolves config through a layered
+fragment system this project doesn't have verified first-hand knowledge of
+for OnePlus's exact `sun perf` target. `scripts/inject_defconfig.sh`
+appends `CONFIG_NANOROOT=y` and `CONFIG_SECURITY_SELINUX_DEVELOP=y` to
+every `*defconfig*`-named file it finds under `kernel_platform/` before the
+build, and `scripts/verify_defconfig.sh` checks afterward whether
+`CONFIG_NANOROOT=y` actually shows up anywhere in the build output — and
+**fails the workflow loudly** if not, rather than silently shipping a
+kernel without the hook compiled in. If it fails, the fix is to find where
+Kleaf actually resolves config for this target (start by grepping
+`kernel_platform/oplus/build/oplus_build_kernel.sh` and the `BUILD.bazel`
+files it references), not to re-run and hope.
+
+**`out/dist/boot.img` is used directly** as this repo's final boot image —
+not run through `patch_boot_kernel.sh`'s "swap a bare kernel `Image` into
+a stock `boot.img`" dance. OnePlus's own build tooling already assembles a
+complete, correctly-headed, flashable `boot.img` from source (confirmed by
+community reports of flashing it directly and booting fine), so there's no
+header-field guesswork needed here the way there would be patching a stock
+image after the fact. `patch_boot_kernel.sh` is kept in this repo for other
+devices/manifests that don't produce a ready-made `boot.img` this way, but
+this workflow doesn't call it.
+
 ## Build requirements you provide
 
-- **Your OnePlus 13's exact matching kernel source** — published by OnePlus
-  via the `OnePlusOSS` GitHub org, as a release tied to your specific
-  OxygenOS build number. Using source that doesn't match your running build
-  closely can produce a kernel that boots incorrectly or not at all. OnePlus
-  has, at times, been slow or inconsistent about publishing source for the
-  very latest OTA — check their open-source releases for what's actually
-  available before assuming a given build is covered.
-- **The correct `defconfig` name** for that source tree — check
-  `arch/arm64/configs/` in the cloned source.
-- **Your stock `boot.img` and `init_boot.img`**, pulled from your current
-  OxygenOS firmware package (OnePlus's full OTA/fastboot ROM zip, or
-  extracted from the device itself via `dd` while rooted-enough to read
-  `/dev/block/by-name/boot` and `init_boot`).
+- **Your SoC codename** (`sm8750` for OnePlus 13) — the one thing the
+  workflow actually asks for.
+- **Your stock `init_boot.img`**, pulled from your current OxygenOS
+  firmware package (OnePlus's full OTA/fastboot ROM zip, or extracted from
+  the device itself via `dd` while rooted-enough to read
+  `/dev/block/by-name/init_boot`). `boot.img` is no longer something you
+  need to supply — it's built from source instead (see above);
+  `boot_img_url`/`input/boot.img` remain in the workflow only as inputs
+  `patch_boot_kernel.sh` would use if you ever retarget this at a device
+  whose build doesn't produce a ready-made `boot.img`.
 - **An unlocked bootloader.** This repo only produces images; it doesn't
   unlock anything. OnePlus's official unlock flow applies to the 13 as
   normal (`fastboot flashing unlock`, with the usual wipe).
@@ -224,13 +307,14 @@ not resolve correctly under a secondary user or work profile.
 ## Running the build
 
 1. Fork/clone this repo.
-2. Either commit your stock images to `input/boot.img` and
-   `input/init_boot.img` (use Git LFS if they're large), or supply
-   `boot_img_url`/`init_boot_img_url` pointing at a download.
+2. Commit your stock `input/init_boot.img` (use Git LFS if it's large), or
+   supply `init_boot_img_url` pointing at a download.
 3. Trigger the workflow (Actions tab → "Build nanoroot" → Run workflow),
-   filling in `kernel_src_url`, `kernel_src_ref`, and `defconfig`.
-4. Download the `nanoroot-build` artifact: `new-boot.img`,
-   `new-init_boot.img`, and the raw kernel `Image` for reference.
+   filling in `soc_codename` (default `sm8750` is already right for
+   OnePlus 13).
+4. Download the `nanoroot-build` artifact: `new-boot.img` (built from
+   source, with nanoroot's kernel hook baked in) and `new-init_boot.img`
+   (your stock ramdisk, patched with the daemon/su/module scripts).
 
 ## Flashing
 

@@ -39,15 +39,30 @@
  *                                   own private storage (chmod'd readable by
  *                                   it) so its WebView can load it via file://
  *
- * --- generic root exec, for module WebUI JS bridges ---
- *   EXEC <byte-count>\n<raw command bytes>
- *       -> runs the command via the shell as root, replies
- *          "<output byte-count>\n<raw stdout bytes>" (stdout capped at 64KB)
+ * --- generic root process spawning, for module WebUI JS bridges ---
+ * Backs the manager app's JS shim that matches the public API of the real
+ * `kernelsu` npm package (https://www.npmjs.com/package/kernelsu) - see
+ * ModuleWebUiActivity.java and README.md's Modules section for the JS side.
  *
- *       This is real, generic root access handed to whatever JS a module's
- *       WebUI loads. That's inherent to what a WebUI feature IS (same as
- *       real KernelSU/Magisk module WebUIs) - only install modules you
- *       actually trust, same as you would for any Magisk/KernelSU module.
+ *   SPAWN <argv_len> <cwd_len> <env_len>\n<argv bytes><cwd bytes><env bytes>
+ *     argv bytes: NUL-separated argv[0..n] (argv[0] is the program - looked
+ *                 up via PATH like execvp(), NOT passed through a shell, so
+ *                 no quoting ambiguity for args with spaces/special chars)
+ *     cwd bytes:  plain path string, may be zero-length (inherit cwd)
+ *     env bytes:  NUL-separated "KEY=VALUE" strings, added to (not
+ *                 replacing) the daemon's own environment, may be
+ *                 zero-length
+ *   Replies, as they become available (true incremental streaming, not
+ *   collected-then-sent) and interleaved however the process actually
+ *   produces them:
+ *     OUT <len>\n<raw bytes>     stdout chunk
+ *     ERR <len>\n<raw bytes>     stderr chunk
+ *     EXIT <code>\n              once, after the process exits; ends the exchange
+ *
+ *   This is real, generic root access handed to whatever JS a module's
+ *   WebUI loads. That's inherent to what a WebUI feature IS (same as real
+ *   KernelSU/Magisk module WebUIs) - only install modules you actually
+ *   trust, same as you would for any Magisk/KernelSU module.
  *
  * Authentication: every connection's peer UID (SO_PEERCRED) is checked
  * against the live UID of MANAGER_PACKAGE, resolved via `pm list packages -U`
@@ -63,10 +78,12 @@
 #include <string.h>
 #include <unistd.h>
 #include <dirent.h>
+#include <poll.h>
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 
 #define SFS_ALLOW       "/sys/kernel/security/nanoroot/allow"
 #define SFS_REVOKE      "/sys/kernel/security/nanoroot/revoke"
@@ -76,8 +93,11 @@
 #define SOCKET_NAME     "nanoroot_daemon"
 #define MAX_UIDS        256
 #define LINE_MAX_LEN    256
-#define EXEC_IN_MAX     4096
-#define EXEC_OUT_MAX    (64 * 1024)
+#define SPAWN_ARGV_MAX  4096
+#define SPAWN_CWD_MAX   512
+#define SPAWN_ENV_MAX   8192
+#define SPAWN_CHUNK     4096
+#define SPAWN_MAX_ARGS  64
 
 static int allow_uids[MAX_UIDS];
 static int allow_count;
@@ -433,63 +453,192 @@ static void cmd_export_webroot(int fd, const char *id)
 	dprintf(fd, "OK\n");
 }
 
-/* ---------------- generic root exec (module WebUI JS bridge) ---------------- */
+/* ---------------- generic root process spawning (module WebUI JS bridge) ---------------- */
 
-static void cmd_exec(int fd, size_t len, const char *prefix, size_t prefix_len)
+/*
+ * Splits a NUL-separated byte block into a NULL-terminated argv-style array
+ * of pointers INTO buf (no copying) - buf must stay alive as long as the
+ * returned array is used. Returns the number of entries found (capped at
+ * SPAWN_MAX_ARGS - 1, leaving room for the NULL terminator).
+ */
+static int split_nul_separated(char *buf, size_t len, char **out, int max_out)
 {
-	char *cmdbuf;
-	char *outbuf;
-	size_t got = 0, total_out = 0;
-	ssize_t n;
-	FILE *p;
+	int count = 0;
+	size_t i = 0;
 
-	if (len == 0 || len > EXEC_IN_MAX) {
-		dprintf(fd, "0\n");
+	while (i < len && count < max_out) {
+		out[count++] = buf + i;
+		while (i < len && buf[i] != '\0')
+			i++;
+		i++; /* skip the NUL */
+	}
+	return count;
+}
+
+static void cmd_spawn(int fd, size_t argv_len, size_t cwd_len, size_t env_len,
+		       const char *prefix, size_t prefix_len)
+{
+	size_t total = argv_len + cwd_len + env_len;
+	char *buf, *argvblock, *cwd, *envblock;
+	char *argv[SPAWN_MAX_ARGS];
+	int argc;
+	size_t got = 0;
+	ssize_t n;
+	int outpipe[2], errpipe[2];
+	pid_t pid;
+
+	if (argv_len == 0 || argv_len > SPAWN_ARGV_MAX ||
+	    cwd_len > SPAWN_CWD_MAX || env_len > SPAWN_ENV_MAX) {
+		dprintf(fd, "EXIT -1\n");
 		return;
 	}
 
-	cmdbuf = malloc(len + 1);
-	outbuf = malloc(EXEC_OUT_MAX);
-	if (!cmdbuf || !outbuf) {
-		free(cmdbuf);
-		free(outbuf);
-		dprintf(fd, "0\n");
+	buf = malloc(total);
+	if (!buf) {
+		dprintf(fd, "EXIT -1\n");
 		return;
 	}
 
 	if (prefix_len > 0) {
-		size_t take = prefix_len < len ? prefix_len : len;
+		size_t take = prefix_len < total ? prefix_len : total;
 
-		memcpy(cmdbuf, prefix, take);
+		memcpy(buf, prefix, take);
 		got = take;
 	}
-	while (got < len) {
-		n = read(fd, cmdbuf + got, len - got);
+	while (got < total) {
+		n = read(fd, buf + got, total - got);
 		if (n <= 0)
 			break;
 		got += (size_t)n;
 	}
-	cmdbuf[got] = '\0';
-
-	p = popen(cmdbuf, "r");
-	free(cmdbuf);
-	if (!p) {
-		free(outbuf);
-		dprintf(fd, "0\n");
+	if (got < total) {
+		free(buf);
+		dprintf(fd, "EXIT -1\n");
 		return;
 	}
 
-	while (total_out < EXEC_OUT_MAX) {
-		n = fread(outbuf + total_out, 1, EXEC_OUT_MAX - total_out, p);
-		if (n <= 0)
-			break;
-		total_out += (size_t)n;
-	}
-	pclose(p);
+	argvblock = buf;
+	cwd = buf + argv_len;
+	envblock = buf + argv_len + cwd_len;
 
-	dprintf(fd, "%zu\n", total_out);
-	write(fd, outbuf, total_out);
-	free(outbuf);
+	argc = split_nul_separated(argvblock, argv_len, argv, SPAWN_MAX_ARGS - 1);
+	argv[argc] = NULL;
+	if (argc == 0) {
+		free(buf);
+		dprintf(fd, "EXIT -1\n");
+		return;
+	}
+
+	if (pipe(outpipe) != 0 || pipe(errpipe) != 0) {
+		free(buf);
+		dprintf(fd, "EXIT -1\n");
+		return;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		free(buf);
+		dprintf(fd, "EXIT -1\n");
+		return;
+	}
+
+	if (pid == 0) {
+		/* child */
+		char *envp[SPAWN_MAX_ARGS];
+		int envc;
+
+		close(outpipe[0]);
+		close(errpipe[0]);
+		dup2(outpipe[1], STDOUT_FILENO);
+		dup2(errpipe[1], STDERR_FILENO);
+		close(outpipe[1]);
+		close(errpipe[1]);
+
+		if (cwd_len > 0) {
+			char cwdbuf[SPAWN_CWD_MAX + 1];
+
+			memcpy(cwdbuf, cwd, cwd_len);
+			cwdbuf[cwd_len] = '\0';
+			if (cwdbuf[0])
+				chdir(cwdbuf);
+		}
+
+		/* env entries are added via setenv(), inheriting the rest of
+		 * the daemon's own environment - NOT a full replace like
+		 * Node's child_process env option. See README's Modules
+		 * section for this known simplification. */
+		envc = split_nul_separated(envblock, env_len, envp, SPAWN_MAX_ARGS - 1);
+		{
+			int i;
+
+			for (i = 0; i < envc; i++) {
+				char *eq = strchr(envp[i], '=');
+
+				if (eq) {
+					*eq = '\0';
+					setenv(envp[i], eq + 1, 1);
+				}
+			}
+		}
+
+		execvp(argv[0], argv);
+		_exit(127); /* execvp only returns on failure */
+	}
+
+	/* parent */
+	close(outpipe[1]);
+	close(errpipe[1]);
+	free(buf);
+
+	{
+		struct pollfd pfds[2];
+		char chunk[SPAWN_CHUNK];
+		int open_out = 1, open_err = 1;
+
+		while (open_out || open_err) {
+			int pr;
+
+			pfds[0].fd = open_out ? outpipe[0] : -1;
+			pfds[0].events = POLLIN;
+			pfds[1].fd = open_err ? errpipe[0] : -1;
+			pfds[1].events = POLLIN;
+
+			pr = poll(pfds, 2, -1);
+			if (pr < 0)
+				break;
+
+			if (open_out && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+				ssize_t r = read(outpipe[0], chunk, sizeof(chunk));
+
+				if (r > 0) {
+					dprintf(fd, "OUT %zd\n", r);
+					write(fd, chunk, (size_t)r);
+				} else {
+					open_out = 0;
+					close(outpipe[0]);
+				}
+			}
+			if (open_err && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+				ssize_t r = read(errpipe[0], chunk, sizeof(chunk));
+
+				if (r > 0) {
+					dprintf(fd, "ERR %zd\n", r);
+					write(fd, chunk, (size_t)r);
+				} else {
+					open_err = 0;
+					close(errpipe[0]);
+				}
+			}
+		}
+	}
+
+	{
+		int status, code;
+
+		waitpid(pid, &status, 0);
+		code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+		dprintf(fd, "EXIT %d\n", code);
+	}
 }
 
 /* ---------------- connection handling ---------------- */
@@ -551,10 +700,13 @@ static void handle_client(int fd)
 		cmd_install_from(fd);
 	} else if (strncmp(buf, "EXPORT_WEBROOT ", 15) == 0) {
 		cmd_export_webroot(fd, buf + 15);
-	} else if (strncmp(buf, "EXEC ", 5) == 0) {
-		size_t len = (size_t)strtoul(buf + 5, NULL, 10);
+	} else if (strncmp(buf, "SPAWN ", 6) == 0) {
+		size_t argv_len = 0, cwd_len = 0, env_len = 0;
 
-		cmd_exec(fd, len, leftover, leftover_len);
+		if (sscanf(buf + 6, "%zu %zu %zu", &argv_len, &cwd_len, &env_len) == 3)
+			cmd_spawn(fd, argv_len, cwd_len, env_len, leftover, leftover_len);
+		else
+			dprintf(fd, "EXIT -1\n");
 	} else {
 		dprintf(fd, "ERR\n");
 	}
