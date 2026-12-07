@@ -38,9 +38,9 @@ class SuperuserPage {
 
         io.execute(() -> {
             List<Row> rows = loadInstalledApps(ctx);
-            Set<Integer> allowed = client.queryAllowList();
+            List<Integer> allowed = client.queryAllowList(); // NanorootClient returns a List, not a Set
             boolean reachable = allowed != null;
-            Set<Integer> allowedSafe = reachable ? allowed : new HashSet<>();
+            Set<Integer> allowedSafe = reachable ? new HashSet<>(allowed) : new HashSet<>();
             for (Row r : rows) r.allowed = allowedSafe.contains(r.uid);
 
             ui.post(() -> {
